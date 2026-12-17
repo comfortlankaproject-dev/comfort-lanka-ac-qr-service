@@ -37,24 +37,82 @@ function seedData() {
   ], bookings: [{ id: 'BK-DEMO1', unitId: 'CLC-1057', customer: 'Demo Customer B', phone: '', type: 'maintenance', date: isoOffset(5), note: 'Demo booking request', status: 'pending', created: new Date().toISOString() }] };
 }
 function getData() { try { const saved = JSON.parse(localStorage.getItem(STORE_KEY)); if (saved && Array.isArray(saved.units) && Array.isArray(saved.bookings)) return saved; } catch (_) {} const fresh = seedData(); localStorage.setItem(STORE_KEY, JSON.stringify(fresh)); return fresh; }
-let data = getData();
+const backendSettings = window.CL_SUPABASE_CONFIG || {};
+const remoteMode = Boolean(backendSettings.url && backendSettings.publishableKey);
+const supabaseClient = remoteMode && window.supabase?.createClient ? window.supabase.createClient(backendSettings.url, backendSettings.publishableKey) : null;
+let data = remoteMode ? { units: [], bookings: [] } : getData();
 let activeView = 'overview';
 let activeModal = null;
 let searchTerm = '';
+let currentSession = null;
 const app = document.getElementById('app');
-function saveData() { localStorage.setItem(STORE_KEY, JSON.stringify(data)); }
+function saveData() { if (!remoteMode) localStorage.setItem(STORE_KEY, JSON.stringify(data)); }
 function getUnit(id) { return data.units.find(u => u.id === id); }
 function servicesFor(unit) { return [...(unit.services || [])].sort((a,b) => String(b.date).localeCompare(String(a.date))); }
 function lastService(unit) { return servicesFor(unit)[0]; }
-function dueState(unit) { const last = lastService(unit); if (!last) return { label: 'සේවාව අවශ්‍යයි', cls: 'status-late', days: -1 }; const nextDate = new Date(`${last.date}T00:00:00`); nextDate.setDate(nextDate.getDate()+180); const remain = Math.ceil((nextDate-new Date(new Date().toDateString()))/86400000); return remain < 0 ? { label: `${Math.abs(remain)} දින ප්‍රමාදයි`, cls: 'status-late', days: remain } : remain <= 30 ? { label: `${remain} දිනකින් සේවාව`, cls: 'status-due', days: remain } : { label: 'නඩත්තුව යාවත්කාලීනයි', cls: 'status-ok', days: remain }; }
+async function loadRemoteData() {
+  const member = await supabaseClient.from('staff_members').select('email').limit(1).maybeSingle();
+  if (member.error) throw member.error;
+  if (!member.data) throw new Error('මෙම ගිණුමට Staff access ලබාදී නැහැ. README හි staff setup බලන්න.');
+  const [unitsResult, servicesResult, bookingsResult] = await Promise.all([
+    supabaseClient.from('ac_units').select('*').order('created_at', { ascending: false }),
+    supabaseClient.from('service_records').select('*').order('performed_on', { ascending: false }),
+    supabaseClient.from('booking_requests').select('*').order('preferred_date', { ascending: true }),
+  ]);
+  for (const result of [unitsResult, servicesResult, bookingsResult]) if (result.error) throw result.error;
+  data.units = unitsResult.data.map(u => ({
+    id: u.public_id, dbId: u.id, qr_token: u.qr_token, name: u.name, customer: u.customer_name,
+    phone: u.customer_phone, location: u.location, model: u.model, serial: u.serial_number,
+    installed: u.installed_on, services: servicesResult.data.filter(s => s.unit_id === u.id).map(s => ({
+      id: s.id, date: s.performed_on, type: s.service_type, technician: s.technician,
+      checked: Array.isArray(s.checklist) ? s.checklist : [], note: s.note, interval: s.interval_days,
+    })),
+  }));
+  data.bookings = bookingsResult.data.map(b => ({
+    id: b.id, dbId: b.id, unitId: unitsResult.data.find(u => u.id === b.unit_id)?.public_id || '',
+    customer: b.customer_name, phone: b.customer_phone, date: b.preferred_date,
+    type: b.service_type, note: b.note, status: b.status, created: b.created_at,
+  }));
+}
+function dueState(unit) { const last = lastService(unit); if (!last) return { label: 'සේවාව අවශ්‍යයි', cls: 'status-late', days: -1 }; const nextDate = new Date(`${last.date}T00:00:00`); nextDate.setDate(nextDate.getDate()+(last.interval || 180)); const remain = Math.ceil((nextDate-new Date(new Date().toDateString()))/86400000); return remain < 0 ? { label: `${Math.abs(remain)} දින ප්‍රමාදයි`, cls: 'status-late', days: remain } : remain <= 30 ? { label: `${remain} දිනකින් සේවාව`, cls: 'status-due', days: remain } : { label: 'නඩත්තුව යාවත්කාලීනයි', cls: 'status-ok', days: remain }; }
 function companyLogo(cls = 'brand-logo') { return `<img class="${cls}" src="comfort-lanka-logo.jpg" alt="Comfort Lanka ලාංඡනය" />`; }
 function navButton(key, label, ico, count = '') { return `<button class="nav-button ${activeView === key ? 'active' : ''}" data-action="nav" data-view="${key}"><span class="nav-icon">${icon(ico)}</span>${label}${count ? `<span class="nav-count">${count}</span>` : ''}</button>`; }
 function headerTitle() { return ({ overview:'දළ විශ්ලේෂණය', units:'AC ඒකක', bookings:'Booking ඉල්ලීම්', history:'සේවා ඉතිහාසය' })[activeView] || 'දළ විශ්ලේෂණය'; }
 function statusBadge(unit) { const s = dueState(unit); return `<span class="status ${s.cls}">${esc(s.label)}</span>`; }
 function adminShell(content) {
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar"><div class="brand">${companyLogo()}<div><div class="brand-name">Comfort Lanka<br/>Engineering</div><div class="brand-kicker">AC CARE · QR PORTAL</div></div></div><div class="side-label">WORKSPACE</div><nav class="side-nav">${navButton('overview','දළ විශ්ලේෂණය','grid')}${navButton('units','AC ඒකක','air',data.units.length)}${navButton('bookings','Booking ඉල්ලීම්','calendar',data.bookings.filter(b=>b.status==='pending').length)}${navButton('history','සේවා ඉතිහාසය','history')}</nav><div class="side-spacer"></div><div class="sidebar-help"><strong>QR එක අලවන්න. සේවා වාර්තාව හමුවේ.</strong><span>එක් AC ඒකකයකට එක් QR code එකක්. පාරිභෝගිකයාට තම සේවා ඉතිහාසය ඕනෑම වෙලාවක බලන්න පුළුවන්.</span><button data-action="new-service">${icon('plus')} සේවා සටහනක් එක් කරන්න</button></div><div class="side-foot">© ${new Date().getFullYear()} Comfort Lanka Engineering</div></aside><main class="main-area"><header class="topbar"><div class="mobile-brand">${companyLogo()}<strong>Comfort Lanka</strong></div><div class="crumb">සේවා පද්ධතිය&nbsp; / &nbsp;<strong>${headerTitle()}</strong></div><div class="top-actions"><span class="live-pill"><i class="live-dot"></i> DEMO WORKSPACE</span><div class="avatar">CL</div></div></header><div class="page-wrap">${content}</div></main></div>`;
+  app.innerHTML = `<div class="app-shell"><aside class="sidebar"><div class="brand">${companyLogo()}<div><div class="brand-name">Comfort Lanka<br/>Engineering</div><div class="brand-kicker">AC CARE · QR PORTAL</div></div></div><div class="side-label">WORKSPACE</div><nav class="side-nav">${navButton('overview','දළ විශ්ලේෂණය','grid')}${navButton('units','AC ඒකක','air',data.units.length)}${navButton('bookings','Booking ඉල්ලීම්','calendar',data.bookings.filter(b=>b.status==='pending').length)}${navButton('history','සේවා ඉතිහාසය','history')}</nav><div class="side-spacer"></div><div class="sidebar-help"><strong>QR එක අලවන්න. සේවා වාර්තාව හමුවේ.</strong><span>එක් AC ඒකකයකට එක් QR code එකක්. පාරිභෝගිකයාට තම සේවා ඉතිහාසය ඕනෑම වෙලාවක බලන්න පුළුවන්.</span><button data-action="new-service">${icon('plus')} සේවා සටහනක් එක් කරන්න</button></div><div class="side-foot">© ${new Date().getFullYear()} Comfort Lanka Engineering</div></aside><main class="main-area"><header class="topbar"><div class="mobile-brand">${companyLogo()}<strong>Comfort Lanka</strong></div><div class="crumb">සේවා පද්ධතිය&nbsp; / &nbsp;<strong>${headerTitle()}</strong></div><div class="top-actions"><span class="live-pill"><i class="live-dot"></i> ${remoteMode ? "LIVE DATABASE" : "DEMO WORKSPACE"}</span>${remoteMode ? `<button class="button button-light button-small" data-action="signout">Sign out</button>` : `<div class="avatar">CL</div>`}</div></header><div class="page-wrap">${content}</div></main></div>`;
 }
-function demoNotice() { return `<div class="demo-banner">${icon('alert')}<span><strong>Demo workspace</strong> · දත්ත මේ browser එකේ පමණක් සුරැකේ. සජීවී customer දත්ත සඳහා README එකේ setup උපදෙස් බලන්න.</span></div>`; }
+function demoNotice() { return remoteMode ? `<div class="live-banner"><i class="live-dot"></i><span><strong>Shared database connected</strong> · AC and booking records sync across devices.</span></div>` : `<div class="demo-banner">${icon('alert')}<span><strong>Demo workspace</strong> · දත්ත මේ browser එකේ පමණක් සුරැකේ. සජීවී customer දත්ත සඳහා README එකේ setup උපදෙස් බලන්න.</span></div>`; }
+function renderLogin(errorMessage = '') {
+  app.innerHTML = `<main class="login-wrap"><section class="login-card">${companyLogo()}<div class="eyebrow">COMFORT LANKA · STAFF ACCESS</div><h1>සේවා පද්ධතියට පිවිසෙන්න</h1><p>AC සේවා වාර්තා සහ booking කළමනාකරණයට staff ගිණුමෙන් sign in වන්න.</p>${errorMessage ? `<div class="login-error">${esc(errorMessage)}</div>` : ''}<form id="staff-login"><div class="field"><label for="staff-email">Email</label><input id="staff-email" name="email" type="email" autocomplete="username" required /></div><div class="field"><label for="staff-password">Password</label><input id="staff-password" name="password" type="password" autocomplete="current-password" required /></div><button class="button button-primary" type="submit">Sign in</button></form><small>Staff ගිණුම් Supabase dashboard එකෙන් ආයතනය විසින් සාදනු ලැබේ.</small></section></main>`;
+  document.getElementById('staff-login')?.addEventListener('submit', async event => {
+    event.preventDefault(); const form = event.currentTarget; if (!form.reportValidity()) return;
+    const fields = new FormData(form); const { data: authData, error } = await supabaseClient.auth.signInWithPassword({ email: fields.get('email'), password: fields.get('password') });
+    if (error) { renderLogin('Email හෝ password පරීක්ෂා කර නැවත උත්සාහ කරන්න.'); return; }
+    currentSession = authData.session;
+    try { await loadRemoteData(); renderAdmin(); } catch (e) { renderLogin(e.message || 'Staff access තහවුරු කළ නොහැක.'); }
+  });
+}
+async function loadPublicQr(token) {
+  try {
+    const { data: unit, error } = await supabaseClient.rpc('get_qr_unit', { p_qr_token: token });
+    if (error) throw error;
+    if (!unit) { publicPage(null); return; }
+    unit.customer = ''; unit.location = ''; unit.qr_token = token; unit.services = Array.isArray(unit.services) ? unit.services : [];
+    data.units = [unit]; publicPage(unit);
+  } catch (_) { publicPage(null); }
+}
+async function startApp() {
+  const params = new URLSearchParams(location.search); const unitId = params.get('unit'); const qrToken = params.get('token');
+  if (remoteMode && !supabaseClient) { app.innerHTML = '<main class="public-main"><div class="not-found"><h1>Database library එක load වුණේ නැහැ</h1><p>Internet connection එක පරීක්ෂා කර පිටුව නැවත පූරණය කරන්න.</p></div></main>'; return; }
+  if (!remoteMode) { if (unitId) publicPage(getUnit(unitId)); else renderAdmin(); return; }
+  if (unitId) { if (qrToken) await loadPublicQr(qrToken); else publicPage(null); return; }
+  const { data: authData, error } = await supabaseClient.auth.getSession();
+  if (error) { renderLogin('දත්ත පද්ධතියට සම්බන්ධ විය නොහැක. Supabase settings පරීක්ෂා කරන්න.'); return; }
+  currentSession = authData.session;
+  if (!currentSession) { renderLogin(); return; }
+  try { await loadRemoteData(); renderAdmin(); } catch (e) { renderLogin(e.message || 'Staff දත්ත ලබාගත නොහැක.'); }
+}
 function heading(title, subtitle, actions = '') { return `<div class="page-heading"><div><div class="eyebrow">COMFORT LANKA · SERVICE DESK</div><h1>${title}</h1><p>${subtitle}</p></div><div class="heading-actions">${actions}</div></div>`; }
 function overviewView() {
   const pending = data.bookings.filter(b => b.status === 'pending'); const due = data.units.filter(u => dueState(u).days <= 30).length; const recent = data.units.toSorted ? data.units.toSorted((a,b)=>String(lastService(b)?.date).localeCompare(String(lastService(a)?.date))) : [...data.units].sort((a,b)=>String(lastService(b)?.date).localeCompare(String(lastService(a)?.date)));
@@ -73,8 +131,8 @@ function renderAdmin() { const content = ({overview:overviewView,units:unitsView
 function checklistMarkup(checked) { return `<div class="checklist">${(checked||[]).map(k=>`<span class="check-pill">✓ ${esc(CHECKS.find(x=>x[0]===k)?.[1]||k)}</span>`).join('')||'<span class="check-pill">Checklist සටහනක් නැහැ</span>'}</div>`; }
 function publicPage(unit) {
   if (!unit) { app.innerHTML=`<div class="public-wrap"><header class="public-top"><div class="public-brand">${companyLogo()}<div><strong>Comfort Lanka Engineering</strong><small>AC CARE · QR PORTAL</small></div></div></header><main class="public-main"><div class="not-found">${companyLogo()}<h1>AC ඒකකය හමු වුණේ නැහැ</h1><p>QR code එක නිවැරදි බව පරීක්ෂා කර Comfort Lanka Engineering අමතන්න.</p><a class="button button-primary" href="${esc(location.pathname)}">සේවා පද්ධතියට යන්න</a></div></main></div>`; return; }
-  const services=servicesFor(unit); const last=services[0]; const status=dueState(unit); const next=new Date(`${last?.date||isoOffset(0)}T00:00:00`); next.setDate(next.getDate()+180);
-  app.innerHTML=`<div class="public-wrap"><header class="public-top"><div class="public-brand">${companyLogo()}<div><strong>Comfort Lanka Engineering</strong><small>AC CARE · QR PORTAL</small></div></div><span class="secure-label">${icon('shield')} නිල AC සේවා වාර්තාව</span></header><main class="public-main"><a class="public-back" href="${esc(location.pathname)}">${icon('chevron')} සේවා ද්වාරය</a><section class="customer-hero"><div class="customer-hero-copy"><div class="eyebrow">ඔබගේ AC සේවා වාර්තාව</div><h1>${esc(unit.name)}</h1><p>${esc(unit.model)} &nbsp;·&nbsp; ${esc(unit.location)}</p></div><div class="unit-id-badge"><span>UNIT ID</span><strong>${esc(unit.id)}</strong></div></section><section class="public-stats"><div class="public-stat"><span>අවසාන සේවාව</span><strong>${dateText(last?.date)}</strong></div><div class="public-stat"><span>ඊළඟ සේවාව</span><strong>${dateText(next.toISOString().slice(0,10))}</strong></div><div class="public-stat"><span>තත්ත්වය</span><strong><span class="status ${status.cls}">${esc(status.label)}</span></strong></div></section><section class="public-grid"><article class="public-panel"><div class="panel-head"><div><div class="panel-title">${icon('history')} සේවා ඉතිහාසය</div><div class="panel-subtitle">මෙම AC ඒකකයට සිදු කළ සේවා සහ පරීක්ෂණ</div></div><span class="nav-count">${services.length} සේවා</span></div><div class="service-timeline">${services.map(s=>`<div class="service-entry"><div class="history-date">${dateText(s.date)}</div><div class="history-track"><i></i></div><div><h3>${esc(TYPES[s.type]||'සේවා සටහන')}</h3><p>${esc(s.note||'Comfort Lanka service team විසින් පරීක්ෂා කරන ලදී.')} · ${esc(s.technician||'Service Team')}</p>${checklistMarkup(s.checked)}</div></div>`).join('')||'<div class="empty-state">සේවා සටහන් එකතු කළ පසු මෙහි පෙන්වයි.</div>'}</div></article><article class="public-panel"><div class="panel-head"><div><div class="panel-title">ඊළඟ සේවාව වෙන්කරගන්න</div><div class="panel-subtitle">ඔබට පහසු දිනයක් තෝරා ඉල්ලීම යොමු කරන්න</div></div></div><form class="booking-form" id="booking-form" data-unit="${esc(unit.id)}"><div id="booking-success"></div><div class="field"><label for="booking-name">ඔබගේ නම</label><input id="booking-name" name="customer" placeholder="නම ඇතුළත් කරන්න" required /></div><div class="field-grid"><div class="field"><label for="booking-phone">දුරකථන අංකය</label><input id="booking-phone" name="phone" type="tel" inputmode="tel" placeholder="07X XXX XXXX" required /></div><div class="field"><label for="booking-date">ඔබට පහසු දිනය</label><input id="booking-date" name="date" type="date" min="${isoOffset(1)}" value="${isoOffset(7)}" required /></div></div><div class="field"><label for="booking-type">සේවා වර්ගය</label><select id="booking-type" name="type"><option value="maintenance">සාමාන්‍ය සේවාව</option><option value="breakdown">දෝෂයක් / Breakdown</option><option value="installation">ස්ථාපන සේවාව</option></select></div><div class="field"><label for="booking-note">අමතර විස්තර</label><textarea id="booking-note" name="note" placeholder="ඔබට අවශ්‍ය සේවාව ගැන කෙටියෙන් සඳහන් කරන්න"></textarea></div><div class="form-note">${icon('shield')} ඔබගේ ඉල්ලීම WhatsApp හරහා අප වෙත යොමු කර දිනය තහවුරු කරගන්න.</div><button class="button button-primary" type="submit">${icon('calendar')} WhatsApp හරහා වෙන්කරගන්න</button></form></article></section><div class="public-footer">© ${new Date().getFullYear()} Comfort Lanka Engineering · AC Care QR Service Portal</div></main></div>`;
+  const services=servicesFor(unit); const last=services[0]; const status=dueState(unit); const next=new Date(`${last?.date||isoOffset(0)}T00:00:00`); next.setDate(next.getDate()+(last?.interval || 180));
+  app.innerHTML=`<div class="public-wrap"><header class="public-top"><div class="public-brand">${companyLogo()}<div><strong>Comfort Lanka Engineering</strong><small>AC CARE · QR PORTAL</small></div></div><span class="secure-label">${icon('shield')} නිල AC සේවා වාර්තාව</span></header><main class="public-main"><a class="public-back" href="${esc(location.pathname)}">${icon('chevron')} සේවා ද්වාරය</a><section class="customer-hero"><div class="customer-hero-copy"><div class="eyebrow">ඔබගේ AC සේවා වාර්තාව</div><h1>${esc(unit.name)}</h1><p>${esc(unit.model)}${unit.location ? ` &nbsp;·&nbsp; ${esc(unit.location)}` : ''}</p></div><div class="unit-id-badge"><span>UNIT ID</span><strong>${esc(unit.id)}</strong></div></section><section class="public-stats"><div class="public-stat"><span>අවසාන සේවාව</span><strong>${dateText(last?.date)}</strong></div><div class="public-stat"><span>ඊළඟ සේවාව</span><strong>${dateText(next.toISOString().slice(0,10))}</strong></div><div class="public-stat"><span>තත්ත්වය</span><strong><span class="status ${status.cls}">${esc(status.label)}</span></strong></div></section><section class="public-grid"><article class="public-panel"><div class="panel-head"><div><div class="panel-title">${icon('history')} සේවා ඉතිහාසය</div><div class="panel-subtitle">මෙම AC ඒකකයට සිදු කළ සේවා සහ පරීක්ෂණ</div></div><span class="nav-count">${services.length} සේවා</span></div><div class="service-timeline">${services.map(s=>`<div class="service-entry"><div class="history-date">${dateText(s.date)}</div><div class="history-track"><i></i></div><div><h3>${esc(TYPES[s.type]||'සේවා සටහන')}</h3><p>${esc(s.note||'Comfort Lanka service team විසින් පරීක්ෂා කරන ලදී.')} · ${esc(s.technician||'Service Team')}</p>${checklistMarkup(s.checked)}</div></div>`).join('')||'<div class="empty-state">සේවා සටහන් එකතු කළ පසු මෙහි පෙන්වයි.</div>'}</div></article><article class="public-panel"><div class="panel-head"><div><div class="panel-title">ඊළඟ සේවාව වෙන්කරගන්න</div><div class="panel-subtitle">ඔබට පහසු දිනයක් තෝරා ඉල්ලීම යොමු කරන්න</div></div></div><form class="booking-form" id="booking-form" data-unit="${esc(unit.id)}"><div id="booking-success"></div><div class="field"><label for="booking-name">ඔබගේ නම</label><input id="booking-name" name="customer" placeholder="නම ඇතුළත් කරන්න" required /></div><div class="field-grid"><div class="field"><label for="booking-phone">දුරකථන අංකය</label><input id="booking-phone" name="phone" type="tel" inputmode="tel" placeholder="07X XXX XXXX" required /></div><div class="field"><label for="booking-date">ඔබට පහසු දිනය</label><input id="booking-date" name="date" type="date" min="${isoOffset(1)}" value="${isoOffset(7)}" required /></div></div><div class="field"><label for="booking-type">සේවා වර්ගය</label><select id="booking-type" name="type"><option value="maintenance">සාමාන්‍ය සේවාව</option><option value="breakdown">දෝෂයක් / Breakdown</option><option value="installation">ස්ථාපන සේවාව</option></select></div><div class="field"><label for="booking-note">අමතර විස්තර</label><textarea id="booking-note" name="note" placeholder="ඔබට අවශ්‍ය සේවාව ගැන කෙටියෙන් සඳහන් කරන්න"></textarea></div><div class="form-note">${icon('shield')} ඔබගේ ඉල්ලීම WhatsApp හරහා අප වෙත යොමු කර දිනය තහවුරු කරගන්න.</div><button class="button button-primary" type="submit">${icon('calendar')} WhatsApp හරහා වෙන්කරගන්න</button></form></article></section><div class="public-footer">© ${new Date().getFullYear()} Comfort Lanka Engineering · AC Care QR Service Portal</div></main></div>`;
   document.getElementById('booking-form')?.addEventListener('submit', submitBooking);
 }
 function modalWrap(title, sub, body, actions='') { return `<div class="modal-backdrop" data-action="backdrop-close"><section class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="modal-head"><div><h2>${title}</h2><p>${sub}</p></div><button class="modal-close" aria-label="වසන්න" data-action="close-modal">${icon('x')}</button></div>${body}${actions?`<div class="modal-actions">${actions}</div>`:''}</section></div>`; }
@@ -82,19 +140,88 @@ function showServiceModal(unitId='') {
   if (!data.units.length) { toast('පළමුව AC ඒකකයක් එක් කරන්න.'); showUnitModal(); return; }
   const opts=data.units.map(u=>`<option value="${esc(u.id)}" ${u.id===unitId?'selected':''}>${esc(u.id)} · ${esc(u.name)}</option>`).join('');
   const checks=CHECKS.map(([k,l])=>`<label class="check-option"><input type="checkbox" name="checked" value="${k}" ${['filter','coil','drain','electrical'].includes(k)?'checked':''}>${l}</label>`).join('');
-  const body=`<form id="service-form"><div class="field"><label>AC ඒකකය</label><select name="unitId" required>${opts}</select></div><div class="field-grid"><div class="field"><label>සේවා වර්ගය</label><select name="type"><option value="maintenance">සාමාන්‍ය සේවාව</option><option value="installation">ස්ථාපනය</option><option value="breakdown">දෝෂ අලුත්වැඩියාව</option></select></div><div class="field"><label>සේවා දිනය</label><input name="date" type="date" value="${isoOffset(0)}" required></div></div><div class="field"><label>පරීක්ෂා කළ checklist අයිතම</label><div class="check-grid">${checks}</div></div><div class="field-grid"><div class="field"><label>කාර්මික ශිල්පියා</label><input name="technician" placeholder="Service Team"></div><div class="field"><label>ඊළඟ සේවාව (දින)</label><input name="interval" type="number" min="30" value="180"></div></div><div class="field"><label>සටහන්</label><textarea name="note" placeholder="කළ වැඩ / සොයාගත් කරුණු..."></textarea></div></form>`;
+  const body=`<form id="service-form"><div class="field"><label>AC ඒකකය</label><select name="unitId" required>${opts}</select></div><div class="field-grid"><div class="field"><label>සේවා වර්ගය</label><select name="type"><option value="maintenance">සාමාන්‍ය සේවාව</option><option value="installation">ස්ථාපනය</option><option value="breakdown">දෝෂ අලුත්වැඩියාව</option></select></div><div class="field"><label>සේවා දිනය</label><input name="date" type="date" value="${isoOffset(0)}" required></div></div><div class="field"><label>පරීක්ෂා කළ checklist අයිතම</label><div class="check-grid">${checks}</div></div><div class="field-grid"><div class="field"><label>කාර්මික ශිල්පියා</label><input name="technician" placeholder="Service Team"></div><div class="field"><label>ඊළඟ සේවාව (දින)</label><input name="interval" type="number" min="30" value="180"></div></div><div class="field"><label>පාරිභෝගිකයාට පෙන්වන සටහන</label><textarea name="note" placeholder="කළ වැඩ / සොයාගත් කරුණු..."></textarea></div></form>`;
   openModal(modalWrap('සේවා සටහනක් එක් කරන්න','Checklist එක සම්පූර්ණ කර වාර්තාව QR page එකට එක් කරන්න.',body,`<button class="button button-light" data-action="close-modal">අවලංගු කරන්න</button><button class="button button-primary" data-action="save-service">${icon('plus')} වාර්තාව සුරකින්න</button>`));
 }
 function showUnitModal() { const body=`<form id="unit-form"><div class="field-grid"><div class="field"><label>ඒකක ID</label><input name="id" placeholder="CLC-3001" required></div><div class="field"><label>පාරිභෝගික නම</label><input name="customer" placeholder="නම" required></div></div><div class="field"><label>AC ස්ථානය / කාමරය</label><input name="name" placeholder="උදා: විසිත්ත කාමරය" required></div><div class="field-grid"><div class="field"><label>AC මාදිලිය / ධාරිතාව</label><input name="model" placeholder="උදා: Inverter • 18,000 BTU" required></div><div class="field"><label>දුරකථන අංකය</label><input name="phone" type="tel" placeholder="07X XXX XXXX"></div></div><div class="field-grid"><div class="field"><label>ස්ථානය</label><input name="location" placeholder="නගරය / ප්‍රදේශය" required></div><div class="field"><label>Serial අංකය</label><input name="serial" placeholder="විකල්ප"></div></div></form>`; openModal(modalWrap('AC ඒකකයක් ලියාපදිංචි කරන්න','QR code එකක් සාදා පාරිභෝගිකයාට ලබාදීමට මූලික තොරතුරු ඇතුළත් කරන්න.',body,`<button class="button button-light" data-action="close-modal">අවලංගු කරන්න</button><button class="button button-primary" data-action="save-unit">${icon('plus')} ඒකකය සුරකින්න</button>`)); }
-function showQrModal(id) { const unit=getUnit(id); if(!unit)return; const url=new URL(location.href);url.search='';url.searchParams.set('unit',unit.id);url.hash='';const link=url.toString(); const body=`<div class="qr-layout"><div class="qr-paper" id="qr-output" aria-label="QR code"></div><div class="qr-info"><strong>${esc(unit.name)}</strong><p>${esc(unit.id)} · ${esc(unit.model)}<br/>මෙම QR එක AC ඒකකයේ පැහැදිලිව පෙනෙන ස්ථානයක අලවන්න.</p><div class="qr-link">${esc(link)}</div><div class="modal-actions"><button class="button button-light button-small" data-action="copy-link" data-link="${esc(link)}">${icon('book')} Link එක copy කරන්න</button><button class="button button-primary button-small" data-action="download-qr" data-id="${esc(unit.id)}">QR download</button></div></div></div>`;openModal(modalWrap('AC sticker QR code','Scan කළ විට අදාළ AC සේවා ඉතිහාසය සහ booking page එක විවෘත වේ.',body));requestAnimationFrame(()=>{const target=document.getElementById('qr-output');if(window.QRCode){target.innerHTML='';new QRCode(target,{text:link,width:144,height:144,colorDark:'#092932',colorLight:'#ffffff',correctLevel:QRCode.CorrectLevel.M});}else target.innerHTML='<div class="empty-state">QR library එක load වුණේ නැහැ.<br/>Internet connection එක පරීක්ෂා කර නැවත විවෘත කරන්න.</div>';}); }
+function showQrModal(id) { const unit=getUnit(id); if(!unit)return; const url=new URL(location.href);url.search='';url.searchParams.set('unit',unit.id);if(unit.qr_token)url.searchParams.set('token',unit.qr_token);url.hash='';const link=url.toString(); const body=`<div class="qr-layout"><div class="qr-paper" id="qr-output" aria-label="QR code"></div><div class="qr-info"><strong>${esc(unit.name)}</strong><p>${esc(unit.id)} · ${esc(unit.model)}<br/>මෙම QR එක AC ඒකකයේ පැහැදිලිව පෙනෙන ස්ථානයක අලවන්න.</p><div class="qr-link">${esc(link)}</div><div class="modal-actions"><button class="button button-light button-small" data-action="copy-link" data-link="${esc(link)}">${icon('book')} Link එක copy කරන්න</button><button class="button button-primary button-small" data-action="download-qr" data-id="${esc(unit.id)}">QR download</button></div></div></div>`;openModal(modalWrap('AC sticker QR code','Scan කළ විට අදාළ AC සේවා ඉතිහාසය සහ booking page එක විවෘත වේ.',body));requestAnimationFrame(()=>{const target=document.getElementById('qr-output');if(window.QRCode){target.innerHTML='';new QRCode(target,{text:link,width:144,height:144,colorDark:'#092932',colorLight:'#ffffff',correctLevel:QRCode.CorrectLevel.M});}else target.innerHTML='<div class="empty-state">QR library එක load වුණේ නැහැ.<br/>Internet connection එක පරීක්ෂා කර නැවත විවෘත කරන්න.</div>';}); }
 function openModal(html) { document.querySelector('.modal-backdrop')?.remove(); activeModal=html;document.body.insertAdjacentHTML('beforeend',html);document.querySelector('.modal-backdrop')?.addEventListener('click',e=>{if(e.target.classList.contains('modal-backdrop'))closeModal();}); }
 function closeModal() { document.querySelector('.modal-backdrop')?.remove(); activeModal=null; }
 function toast(message) { document.querySelector('.toast')?.remove();document.body.insertAdjacentHTML('beforeend',`<div class="toast" role="status">${esc(message)}</div>`);setTimeout(()=>document.querySelector('.toast')?.remove(),2600); }
-function submitService() { const form=document.getElementById('service-form');if(!form.reportValidity())return;const f=new FormData(form),unit=getUnit(f.get('unitId'));const service={id:`SR-${Date.now().toString(36).toUpperCase()}`,date:f.get('date'),type:f.get('type'),technician:f.get('technician')||'Service Team',checked:f.getAll('checked'),note:f.get('note')||'සේවා checklist එක සම්පූර්ණ කළා.'};unit.services=[service,...(unit.services||[])];saveData();closeModal();renderAdmin();toast('සේවා වාර්තාව සුරැකුවා.'); }
-function submitUnit() { const form=document.getElementById('unit-form');if(!form.reportValidity())return;const f=new FormData(form);const id=String(f.get('id')).trim().toUpperCase();if(getUnit(id)){toast('මෙම ඒකක ID එක දැනටමත් භාවිතා වෙනවා.');return;}data.units.push({id,name:String(f.get('name')).trim(),customer:String(f.get('customer')).trim(),phone:String(f.get('phone')).trim(),location:String(f.get('location')).trim(),model:String(f.get('model')).trim(),serial:String(f.get('serial')).trim()||'—',installed:isoOffset(0),services:[]});saveData();closeModal();renderAdmin();toast('AC ඒකකය එකතු කළා. දැන් QR එක සාදන්න.');showQrModal(id); }
-function submitBooking(event) { event.preventDefault();const form=event.currentTarget;if(!form.reportValidity())return;const f=new FormData(form),unit=getUnit(form.dataset.unit);const booking={id:`BK-${Date.now().toString(36).toUpperCase()}`,unitId:unit.id,customer:String(f.get('customer')).trim(),phone:String(f.get('phone')).trim(),date:f.get('date'),type:f.get('type'),note:String(f.get('note')).trim(),status:'pending',created:new Date().toISOString()};data.bookings.unshift(booking);saveData();document.getElementById('booking-success').innerHTML='<div class="success-note"><strong>Booking ඉල්ලීම සූදානම්!</strong><br/>WhatsApp විවෘත වූ පසු ඉල්ලීම Comfort Lanka Engineering වෙත යොමු කරන්න. දිනය අපගේ කණ්ඩායම තහවුරු කරනු ඇත.</div>';const message=[`Hello ${COMPANY}, I would like to book an AC service.`,`Unit: ${unit.id} – ${unit.name}`,`Customer: ${booking.customer}`,`Phone: ${booking.phone}`,`Preferred date: ${dateText(booking.date)}`,`Service: ${TYPES[booking.type]}`,booking.note?`Note: ${booking.note}`:''].filter(Boolean).join('\\n');window.open(`https://wa.me/${COMPANY_WHATSAPP}?text=${encodeURIComponent(message)}`,'_blank','noopener,noreferrer');toast('WhatsApp booking එක සූදානම් කළා.'); }
+async function submitService() {
+  const form = document.getElementById('service-form');
+  if (!form.reportValidity()) return;
+  const f = new FormData(form); const unit = getUnit(f.get('unitId'));
+  const service = { id: `SR-${Date.now().toString(36).toUpperCase()}`, date: f.get('date'), type: f.get('type'), technician: f.get('technician') || 'Service Team', checked: f.getAll('checked'), interval: Number(f.get('interval')) || 180, note: f.get('note') || 'සේවා checklist එක සම්පූර්ණ කළා.' };
+  try {
+    if (remoteMode) {
+      const { error } = await supabaseClient.from('service_records').insert({ unit_id: unit.dbId, performed_on: service.date, service_type: service.type, technician: service.technician, checklist: service.checked, note: service.note, interval_days: Number(f.get('interval')) || 180 });
+      if (error) throw error;
+      await loadRemoteData();
+    } else { unit.services = [service, ...(unit.services || [])]; saveData(); }
+    closeModal(); renderAdmin(); toast('සේවා වාර්තාව සුරැකුවා.');
+  } catch (error) { toast(error.message || 'Could not save the service record.'); }
+}
+async function submitUnit() {
+  const form = document.getElementById('unit-form');
+  if (!form.reportValidity()) return;
+  const f = new FormData(form); const id = String(f.get('id')).trim().toUpperCase();
+  if (getUnit(id)) { toast('මෙම ඒකක ID එක දැනටමත් භාවිතා වෙනවා.'); return; }
+  const unit = { id, name: String(f.get('name')).trim(), customer: String(f.get('customer')).trim(), phone: String(f.get('phone')).trim(), location: String(f.get('location')).trim(), model: String(f.get('model')).trim(), serial: String(f.get('serial')).trim() || '—', installed: isoOffset(0), services: [] };
+  try {
+    if (remoteMode) {
+      const { data: savedUnit, error } = await supabaseClient.from('ac_units').insert({ public_id: unit.id, name: unit.name, customer_name: unit.customer, customer_phone: unit.phone, location: unit.location, model: unit.model, serial_number: unit.serial, installed_on: unit.installed }).select('*').single();
+      if (error) throw error;
+      Object.assign(unit, { dbId: savedUnit.id, qr_token: savedUnit.qr_token });
+    }
+    data.units.unshift(unit); saveData(); closeModal(); renderAdmin(); toast('AC ඒකකය එකතු කළා. දැන් QR එක සාදන්න.'); showQrModal(id);
+  } catch (error) { toast(error.message || 'AC ඒකකය සුරැකිය නොහැක.'); }
+}
+async function submitBooking(event) {
+  event.preventDefault(); const form = event.currentTarget;
+  if (!form.reportValidity()) return;
+  const f = new FormData(form); const unit = getUnit(form.dataset.unit);
+  if (!unit) { toast('QR එක නිවැරදි දැයි පරීක්ෂා කරන්න.'); return; }
+  const booking = { id: `BK-${Date.now().toString(36).toUpperCase()}`, unitId: unit.id, customer: String(f.get('customer')).trim(), phone: String(f.get('phone')).trim(), date: f.get('date'), type: f.get('type'), note: String(f.get('note')).trim(), status: 'pending', created: new Date().toISOString() };
+  try {
+    if (remoteMode) {
+      const { error } = await supabaseClient.rpc('submit_qr_booking', { p_qr_token: unit.qr_token, p_customer_name: booking.customer, p_customer_phone: booking.phone, p_preferred_date: booking.date, p_service_type: booking.type, p_note: booking.note });
+      if (error) throw error;
+    } else { data.bookings.unshift(booking); saveData(); }
+    document.getElementById('booking-success').innerHTML = '<div class="success-note"><strong>Booking ඉල්ලීම සූදානම්!</strong><br/>WhatsApp විවෘත වූ පසු ඉල්ලීම Comfort Lanka Engineering වෙත යොමු කරන්න. දිනය අපගේ කණ්ඩායම තහවුරු කරනු ඇත.</div>';
+    const message = [`Hello ${COMPANY}, I would like to book an AC service.`, `Unit: ${unit.id} – ${unit.name}`, `Customer: ${booking.customer}`, `Phone: ${booking.phone}`, `Preferred date: ${dateText(booking.date)}`, `Service: ${TYPES[booking.type]}`, booking.note ? `Note: ${booking.note}` : ''].filter(Boolean).join('\n');
+    window.open(`https://wa.me/${COMPANY_WHATSAPP}?text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer'); toast('WhatsApp booking එක සූදානම් කළා.');
+  } catch (error) { document.getElementById('booking-success').innerHTML = `<div class="login-error">${esc(error.message || 'Booking එක යොමු කළ නොහැක.')}</div>`; }
+}
 function downloadQr(id) { const canvas=document.querySelector('#qr-output canvas');const img=document.querySelector('#qr-output img');const href=canvas?canvas.toDataURL('image/png'):img?.src;if(!href){toast('QR code එක සූදානම් නැහැ.');return;}const a=document.createElement('a');a.href=href;a.download=`${id}-comfort-lanka-qr.png`;a.click();toast('QR image එක download කළා.'); }
-function handleAction(action, target) { const id=target.dataset.id;switch(action){case 'nav':activeView=target.dataset.view;searchTerm='';renderAdmin();break;case 'new-service':showServiceModal();break;case 'service-for':showServiceModal(id);break;case 'new-unit':showUnitModal();break;case 'qr':showQrModal(id);break;case 'public':location.href=`${location.pathname}?unit=${encodeURIComponent(id)}`;break;case 'close-modal':closeModal();break;case 'save-service':submitService();break;case 'save-unit':submitUnit();break;case 'download-qr':downloadQr(id);break;case 'copy-link':navigator.clipboard?.writeText(target.dataset.link).then(()=>toast('Link එක copy කළා.')).catch(()=>toast('Link එක copy කළ නොහැක.'));break;case 'booking-toggle':{const b=data.bookings.find(x=>x.id===id);if(b){b.status=b.status==='confirmed'?'pending':'confirmed';saveData();renderAdmin();toast('Booking තත්ත්වය යාවත්කාලීන කළා.');}break;}case 'backdrop-close':closeModal();break;}}
-document.addEventListener('click',event=>{const target=event.target.closest('[data-action]');if(target)handleAction(target.dataset.action,target);});
-document.addEventListener('keydown',event=>{if(event.key==='Escape')closeModal();});
-const unitId=new URLSearchParams(location.search).get('unit');if(unitId)publicPage(getUnit(unitId));else renderAdmin();
+async function handleAction(action, target) {
+  const id = target.dataset.id;
+  switch (action) {
+    case 'nav': activeView = target.dataset.view; searchTerm = ''; renderAdmin(); break;
+    case 'new-service': showServiceModal(); break;
+    case 'service-for': showServiceModal(id); break;
+    case 'new-unit': showUnitModal(); break;
+    case 'qr': showQrModal(id); break;
+    case 'public': { const unit = getUnit(id); const url = new URL(location.href); url.search = ''; url.searchParams.set('unit', id); if (unit?.qr_token) url.searchParams.set('token', unit.qr_token); location.href = url.toString(); break; }
+    case 'close-modal': closeModal(); break;
+    case 'save-service': await submitService(); break;
+    case 'save-unit': await submitUnit(); break;
+    case 'download-qr': downloadQr(id); break;
+    case 'copy-link': navigator.clipboard?.writeText(target.dataset.link).then(() => toast('Link එක copy කළා.')).catch(() => toast('Link එක copy කළ නොහැක.')); break;
+    case 'signout': { const { error } = await supabaseClient.auth.signOut(); if (error) throw error; currentSession = null; data = { units: [], bookings: [] }; renderLogin(); break; }
+    case 'booking-toggle': {
+      const booking = data.bookings.find(x => x.id === id);
+      if (booking) {
+        const status = booking.status === 'confirmed' ? 'pending' : 'confirmed';
+        if (remoteMode) { const { error } = await supabaseClient.from('booking_requests').update({ status }).eq('id', booking.dbId); if (error) throw error; await loadRemoteData(); }
+        else { booking.status = status; saveData(); }
+        renderAdmin(); toast('Booking තත්ත්වය යාවත්කාලීන කළා.');
+      }
+      break;
+    }
+    case 'backdrop-close': closeModal(); break;
+  }
+}
+document.addEventListener('click', event => { const target = event.target.closest('[data-action]'); if (target) handleAction(target.dataset.action, target).catch(error => toast(error.message || 'මෙම ක්‍රියාව සම්පූර්ණ කළ නොහැක.')); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape') closeModal(); });
+startApp();
